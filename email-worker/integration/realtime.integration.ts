@@ -2,6 +2,8 @@ import { env } from 'cloudflare:workers'
 import { applyD1Migrations } from 'cloudflare:test'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Hono } from 'hono'
+import { fetchApi } from '../src/app/api'
+import { sha256 } from '../src/features/auth/session/auth'
 import type { Env, SessionUser } from '../src/app/types'
 import type { AppContext } from '../src/app/context'
 import { encryptMicrosoftCredential, microsoftCredentialContext } from '../src/features/microsoft/microsoft-credentials'
@@ -307,6 +309,51 @@ describe('realtime final recovery verification', () => {
     expect(checkResponse.status).toBe(200)
     expect(await checkResponse.json()).toEqual({ checked: 1, synced: 1, newMessages: 1 })
     expect(open).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves 101 WebSocket upgrades through the full fetchApi middleware and enqueues Telegram notifications on direct sync', async () => {
+    const token = 'realtime-ws-session-token'
+    const tokenHash = await sha256(token)
+    const nowSec = Math.floor(Date.now() / 1000)
+    await env.DB.prepare(
+      'INSERT INTO sessions(id_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)',
+    ).bind(tokenHash, 'realtime-user', nowSec + 3600, nowSec).run()
+    await env.DB.prepare(
+      `INSERT INTO notification_endpoints(id,user_id,chat_id,enabled,enabled_at,status,sources_json,created_at,updated_at)
+       VALUES('tg-ep-1','realtime-user','123456',1,1,'active','["gmail"]',1,1)`,
+    ).run()
+    await env.DB.prepare("UPDATE gmail_imap_accounts SET last_synced_at=1 WHERE id='realtime-gmail'").run()
+
+    const notifSend = vi.fn(async () => undefined)
+    const fullEnv: Env = {
+      ...environment(),
+      NOTIFICATION_QUEUE: { send: notifSend } as unknown as Env['NOTIFICATION_QUEUE'],
+    }
+    const wsRequest = new Request('https://mail.example.com/api/realtime/updates', {
+      headers: {
+        Origin: 'https://mail.example.com',
+        Upgrade: 'websocket',
+        Cookie: `omnimail_session=${token}`,
+      },
+    })
+    const wsResponse = await fetchApi(wsRequest, fullEnv, context)
+    expect(wsResponse.status).toBe(101)
+    expect(wsResponse.webSocket).toBeTruthy()
+    const socket = wsResponse.webSocket!
+    socket.accept()
+    const received = new Promise<unknown>((resolve) => socket.addEventListener('message', (event) => {
+      const body = JSON.parse(String(event.data))
+      if (body.type === 'indexed') resolve(body)
+    }))
+
+    const eventReq = await signed('/api/internal/realtime/events', {
+      subscriptionId: 'realtime-sub', generation: 1, type: 'exists', detectedAt: Date.now(),
+    })
+    const eventRes = await realtimeServiceApi(eventReq, fullEnv, context)
+    expect(eventRes.status).toBe(202)
+    expect(await received).toMatchObject({ type: 'indexed', provider: 'gmail', accountId: 'realtime-gmail' })
+    expect(notifSend).toHaveBeenCalledTimes(1)
+    socket.close()
   })
 })
 

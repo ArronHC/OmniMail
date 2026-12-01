@@ -133,7 +133,20 @@ export class ListenerManager {
     if (entry.stopped || entry.sending || !entry.eventAt) return
     const at = entry.eventAt; const type = entry.eventType || 'exists'
     entry.eventAt = undefined; entry.sending = true
-    try { await this.api.event(entry.account, type, at); this.metrics.sent++ }
+    const started = Date.now()
+    try {
+      const result = await this.api.event(entry.account, type, at) as { synced?: boolean; queued?: boolean; coalesced?: boolean } | undefined
+      this.metrics.sent++
+      this.log({
+        event: 'event_sent',
+        account: entry.account.id,
+        provider: entry.account.provider,
+        type,
+        durationMs: Date.now() - started,
+        synced: Boolean(result?.synced),
+        queued: Boolean(result?.queued),
+      })
+    }
     catch (error) {
       this.metrics.failures++
       if (error instanceof ServiceError && [401, 403].includes(error.status)) { this.remove(entry.account.id); return }

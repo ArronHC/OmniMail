@@ -6,6 +6,7 @@ import { syncQqMailAccount } from '../qq-mail/qq-mail-sync'
 import { syncNaverMailAccount } from '../naver-mail/naver-mail-sync'
 import { syncYandexMailAccount } from '../yandex-mail/yandex-mail-sync'
 import { syncExternalMailAccount } from '../external-mail/external-mail-sync'
+import { enqueuePendingNotifications } from '../telegram/telegram-delivery'
 import { PROVIDERS, type Provider } from './types'
 
 const ACTIVE_CHECK_COOLDOWN_SECONDS = 20
@@ -94,6 +95,9 @@ export async function checkActiveProviderAccounts(
       synced += 1
       newMessages += outcome.value.newMessages ?? 0
     }
+  }
+  if (newMessages > 0) {
+    await enqueuePendingNotifications(env).catch(() => undefined)
   }
   return { checked: candidates.length, synced, newMessages }
 }

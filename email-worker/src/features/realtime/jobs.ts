@@ -7,6 +7,7 @@ import { syncQqMailAccount } from '../qq-mail/qq-mail-sync'
 import { syncNaverMailAccount } from '../naver-mail/naver-mail-sync'
 import { syncYandexMailAccount } from '../yandex-mail/yandex-mail-sync'
 import { syncExternalMailAccount } from '../external-mail/external-mail-sync'
+import { enqueuePendingNotifications } from '../telegram/telegram-delivery'
 import { bounded, PROVIDERS, realtimeEnabled, validSubscription } from './types'
 
 type Job = { requested_seq: number; completed_seq: number; detected_at: number; received_at: number }
@@ -122,6 +123,7 @@ async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry
         .bind(measurementId, id, subscription.provider, job.detected_at, job.received_at, indexedAt, duration, Math.floor(indexedAt / 1000)),
     ])
     console.info(JSON.stringify({ event: 'realtime_indexed', subscriptionId: id, measurementId, provider: subscription.provider, detectedAt: job.detected_at, receivedAt: job.received_at, indexedAt, durationMs: duration }))
+    await enqueuePendingNotifications(env).catch(() => undefined)
     // Recheck authorization after IMAP work; revoked accounts never broadcast to clients.
     if (await validSubscription(env, id) && env.REALTIME_UPDATES) {
       const stub = env.REALTIME_UPDATES.get(env.REALTIME_UPDATES.idFromName(subscription.user_id))

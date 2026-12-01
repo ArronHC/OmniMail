@@ -8,7 +8,6 @@ import { checkActiveProviderAccounts } from './active-check'
 export const realtimeRoutes = new Hono<AppContext>()
 realtimeRoutes.get('/updates', async (c) => {
   if (!c.env.REALTIME_UPDATES) return c.json({ error: 'Updates binding unavailable' }, 503)
-  c.header('Cache-Control', 'no-store')
   const stub = c.env.REALTIME_UPDATES.get(c.env.REALTIME_UPDATES.idFromName(c.get('user').id))
   return stub.fetch(c.req.raw)
 })

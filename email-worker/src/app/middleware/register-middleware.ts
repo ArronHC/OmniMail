@@ -57,6 +57,8 @@ app.use('*', async (context, next) => {
 
   if (!originAllowed) return context.json({ error: 'Origin is not allowed.' }, 403)
   await next()
+  // Never clone/mutate headers on a 101 WebSocket upgrade response in Cloudflare Workers.
+  if (context.res.status === 101) return
 
   if (requestOrigin) context.header('Access-Control-Allow-Origin', requestOrigin)
   context.header('Access-Control-Allow-Credentials', 'true')
