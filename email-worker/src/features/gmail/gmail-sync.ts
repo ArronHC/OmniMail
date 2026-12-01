@@ -182,7 +182,7 @@ export async function syncGmailAccount(
     const account = await gmailAccountForSync(env, accountId)
     if (!account) throw new Error('credential_key_unavailable')
     client = await gmailClient(account.email, account.appPassword)
-    await client.open()
+    await client.open(fastOnly)
     const mailbox = await client.examineInbox()
     const reset = account.uidValidity !== mailbox.uidValidity
     const incrementalFast = !reset && fastOnly

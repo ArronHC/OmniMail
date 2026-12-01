@@ -10,9 +10,9 @@ export type ListenerOptions = { maxConnections: number; fallbackSeconds: number;
 export type ImapFactory = (credential: Credential) => ImapFlow
 const defaultFactory: ImapFactory = (c) => new ImapFlow({
   host: c.host, port: c.port, secure: true, auth: { user: c.email, ...c.auth },
-  logger: false, emitLogs: false, disableCompression: true,
-  connectionTimeout: 30_000, greetingTimeout: 15_000, socketTimeout: 10 * 60_000,
-  maxIdleTime: 5 * 60_000, tls: { rejectUnauthorized: true },
+  logger: false, emitLogs: false, disableCompression: true, disableAutoIdle: true,
+  connectionTimeout: 30_000, greetingTimeout: 15_000, socketTimeout: 5 * 60_000,
+  maxIdleTime: 3 * 60_000, tls: { rejectUnauthorized: true },
 })
 type Entry = {
   account: ManifestAccount; client?: ImapFlow; stopped: boolean; connecting: boolean
@@ -28,6 +28,13 @@ export class ListenerManager {
   constructor(private api: WorkerApi, private options: ListenerOptions, private factory: ImapFactory = defaultFactory,
     private log: (record: Record<string, unknown>) => void = (record) => console.log(JSON.stringify(record))) {}
   healthy() { return !this.stopped && Date.now() - this.lastManifestAt < this.options.reconcileSeconds * 3000 }
+  statusSnapshot() {
+    return [...this.entries.values()].map((entry) => ({
+      provider: entry.account.provider,
+      idle: entry.idle,
+      idling: Boolean((entry.client as unknown as { idling?: boolean } | undefined)?.idling),
+    }))
+  }
   async reconcile() {
     try {
       const manifest = await this.api.manifest()
@@ -71,6 +78,14 @@ export class ListenerManager {
       })
       client.on('exists', (data?: { count?: number; prevCount?: number }) => {
         if (data && typeof data.count === 'number' && typeof data.prevCount === 'number' && data.count <= data.prevCount) return
+        this.log({
+          event: 'exists_received',
+          account: entry.account.id,
+          provider: entry.account.provider,
+          count: data?.count,
+          prevCount: data?.prevCount,
+          idling: Boolean((client as unknown as { idling?: boolean }).idling),
+        })
         this.notify(entry, 'exists')
       })
       await client.connect()
@@ -82,11 +97,12 @@ export class ListenerManager {
       this.log({ event: 'connected', account: entry.account.id, provider: entry.account.provider, idle: entry.idle })
       await this.api.status(entry.account, entry.idle ? 'idle' : 'fallback').catch(() => undefined)
       this.notify(entry, 'reconnected') // Catch up arrivals while disconnected; Worker owns UID cursor.
-      entry.heartbeat = setInterval(() => {
-        if (entry.stopped) return
-        if (entry.idle) void client.noop().catch(() => client.close())
-        else this.notify(entry, 'fallback')
-      }, (entry.idle ? 120 : this.options.fallbackSeconds) * 1000)
+      if (!entry.idle) {
+        entry.heartbeat = setInterval(() => {
+          if (entry.stopped) return
+          this.notify(entry, 'fallback')
+        }, this.options.fallbackSeconds * 1000)
+      }
       // A Microsoft access token is never refreshed on the VPS. Reconnect using Worker-issued credentials.
       if (credential.tokenExpiresAt) entry.tokenTimer = setTimeout(() => client.close(), Math.max(5000, credential.tokenExpiresAt - Date.now() - 90_000))
     } catch (error) {

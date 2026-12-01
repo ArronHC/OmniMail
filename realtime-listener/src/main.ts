@@ -28,7 +28,7 @@ const reconciliation = setInterval(() => void manager.reconcile(), options.recon
 const server = createServer((request, response) => {
   if (request.url !== '/health') { response.writeHead(404).end(); return }
   response.writeHead(manager.healthy() ? 200 : 503, { 'Content-Type': 'application/json' })
-  response.end(JSON.stringify({ healthy: manager.healthy(), active: manager.entries.size, metrics: manager.metrics }))
+  response.end(JSON.stringify({ healthy: manager.healthy(), active: manager.entries.size, connections: manager.statusSnapshot(), metrics: manager.metrics }))
 })
 server.listen(number('HEALTH_PORT', 9090, 1024, 65535), '0.0.0.0')
 function shutdown() { clearInterval(reconciliation); manager.stop(); server.close(); setTimeout(() => process.exit(0), 2000).unref() }

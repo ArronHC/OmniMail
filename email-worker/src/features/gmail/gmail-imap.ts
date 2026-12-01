@@ -45,8 +45,9 @@ export class GmailImapClient {
     private readonly appPassword: string,
   ) {}
 
-  async open(): Promise<void> {
+  async open(fast = false): Promise<void> {
     await this.connection.open(this.email, this.appPassword)
+    if (fast) return
     const capability = await this.connection.command('CAPABILITY')
     if (!capability.lines.some((line) => /\bX-GM-EXT-1\b/i.test(line))) {
       throw new ImapConnectionError(502, 'Gmail 服务未提供所需的 IMAP 扩展。', true)
