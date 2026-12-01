@@ -6,7 +6,7 @@ import {
 } from './schema-migrations'
 import { DOMAIN_CLEANUP_MIGRATION } from './schema-migration-domain-cleanup'
 
-const schemaChecks = new WeakMap<D1Database, Promise<void>>()
+const schemaReady = new WeakSet<D1Database>()
 
 function migrationTableExists(db: D1Database) {
   return db.prepare(
@@ -121,14 +121,9 @@ async function ensureRequiredMigrations(db: D1Database): Promise<void> {
   }
 }
 
-export function ensureSchema(db: D1Database): Promise<void> {
-  const current = schemaChecks.get(db)
-  if (current) return current
-
-  const check = ensureRequiredMigrations(db)
-  schemaChecks.set(db, check)
-  check.catch(() => {
-    if (schemaChecks.get(db) === check) schemaChecks.delete(db)
-  })
-  return check
+export async function ensureSchema(db: D1Database): Promise<void> {
+  if (schemaReady.has(db)) return
+  // Never share an in-flight I/O Promise across concurrent Worker requests.
+  await ensureRequiredMigrations(db)
+  schemaReady.add(db)
 }

@@ -1,7 +1,7 @@
 import type { Env } from '../../../app/types'
 
 const SYNC_SETTING = 'super_admin_identity'
-let activeSync: { email: string; promise: Promise<void> } | undefined
+let syncedEmail: string | undefined
 
 async function syncIdentity(env: Env, email: string): Promise<void> {
   const { results } = await env.DB.prepare(
@@ -46,13 +46,9 @@ async function syncIdentity(env: Env, email: string): Promise<void> {
   ).bind(SYNC_SETTING, email).run()
 }
 
-export function syncSuperAdminIdentity(env: Env, email: string): Promise<void> {
-  if (!email) return Promise.resolve()
-  if (activeSync?.email === email) return activeSync.promise
-  const promise = syncIdentity(env, email).catch((error) => {
-    activeSync = undefined
-    throw error
-  })
-  activeSync = { email, promise }
-  return promise
+export async function syncSuperAdminIdentity(env: Env, email: string): Promise<void> {
+  if (!email || syncedEmail === email) return
+  // Never share an in-flight I/O Promise across concurrent Worker requests.
+  await syncIdentity(env, email)
+  syncedEmail = email
 }
