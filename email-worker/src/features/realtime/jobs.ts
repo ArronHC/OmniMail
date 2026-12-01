@@ -1,5 +1,6 @@
 import { realtimeMetrics } from './metrics'
 import type { Env, MailQueueJob } from '../../app/types'
+import { DEFAULT_MAIL_SYNC_LIMIT } from '../../platform/imap/sync-limit'
 import { syncGmailAccount } from '../gmail/gmail-sync'
 import { syncMicrosoftAccount } from '../microsoft/microsoft-sync'
 import { syncQqMailAccount } from '../qq-mail/qq-mail-sync'
@@ -9,8 +10,8 @@ import { syncExternalMailAccount } from '../external-mail/external-mail-sync'
 import { bounded, PROVIDERS, realtimeEnabled, validSubscription } from './types'
 
 type Job = { requested_seq: number; completed_seq: number; detected_at: number; received_at: number }
-export async function receiveRealtimeEvent(env: Env, id: string, detectedAt: number, now = Date.now()) {
-  const minimum = bounded(env.REALTIME_ACCOUNT_MIN_INTERVAL_MS, 3000, 1000, 60_000)
+async function markRealtimeDirty(env: Env, id: string, detectedAt: number, now: number) {
+  const minimum = bounded(env.REALTIME_ACCOUNT_MIN_INTERVAL_MS, 1000, 1000, 60_000)
   const accepted = await env.DB.prepare(
     `UPDATE realtime_subscriptions SET last_event_at = ?, updated_at = ?
      WHERE id = ? AND enabled = 1 AND (last_event_at IS NULL OR last_event_at <= ?)`,
@@ -23,22 +24,40 @@ export async function receiveRealtimeEvent(env: Env, id: string, detectedAt: num
        detected_at = CASE WHEN requested_seq = completed_seq THEN excluded.detected_at ELSE detected_at END,
        received_at = CASE WHEN requested_seq = completed_seq THEN excluded.received_at ELSE received_at END`,
   ).bind(id, now, detectedAt, now).run()
+  return Boolean(accepted.meta.changes)
+}
+async function enqueueRealtimeFallback(env: Env, id: string, now: number) {
   const dispatch = await env.DB.prepare(`UPDATE realtime_jobs SET queued_until = ?
     WHERE subscription_id = ? AND lease_until <= ? AND queued_until <= ?`)
     .bind(now + 30_000, id, now, now).run()
-  if (dispatch.meta.changes) {
-    const job = await env.DB.prepare('SELECT next_attempt_at FROM realtime_jobs WHERE subscription_id = ?')
-      .bind(id).first<{ next_attempt_at: number }>()
-    try {
-      const delaySeconds = Math.min(30, Math.max(0, Math.ceil(((job?.next_attempt_at || 0) - now) / 1000)))
-      await env.MAIL_QUEUE.send({ kind: 'realtime-sync', subscriptionId: id }, { delaySeconds })
-      console.info(JSON.stringify({ event: 'realtime_enqueued', subscriptionId: id, delaySeconds, queueWrites: 1 }))
-    } catch (error) {
-      await env.DB.prepare('UPDATE realtime_jobs SET queued_until=0 WHERE subscription_id=?').bind(id).run()
-      throw error
-    }
+  if (!dispatch.meta.changes) return false
+  const job = await env.DB.prepare('SELECT next_attempt_at FROM realtime_jobs WHERE subscription_id = ?')
+    .bind(id).first<{ next_attempt_at: number }>()
+  try {
+    const delaySeconds = Math.min(30, Math.max(0, Math.ceil(((job?.next_attempt_at || 0) - now) / 1000)))
+    await env.MAIL_QUEUE.send({ kind: 'realtime-sync', subscriptionId: id }, { delaySeconds })
+    console.info(JSON.stringify({ event: 'realtime_enqueued', subscriptionId: id, delaySeconds, queueWrites: 1 }))
+    return true
+  } catch (error) {
+    await env.DB.prepare('UPDATE realtime_jobs SET queued_until=0 WHERE subscription_id=?').bind(id).run()
+    throw error
   }
-  return Boolean(accepted.meta.changes)
+}
+export async function receiveRealtimeEvent(env: Env, id: string, detectedAt: number, now = Date.now()) {
+  const accepted = await markRealtimeDirty(env, id, detectedAt, now)
+  await enqueueRealtimeFallback(env, id, now)
+  return accepted
+}
+export async function dispatchRealtimeEvent(env: Env, id: string, detectedAt: number, now = Date.now()) {
+  const accepted = await markRealtimeDirty(env, id, detectedAt, now)
+  try {
+    const outcome = await runRealtimeJob(env, id)
+    if (outcome === 'done') return { accepted, synced: true, queued: false }
+  } catch {
+    // Fall back to durable queue below if direct execution fails.
+  }
+  const queued = await enqueueRealtimeFallback(env, id, Date.now())
+  return { accepted, synced: false, queued }
 }
 async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry'> {
   if (!realtimeEnabled(env)) return 'done'
@@ -72,19 +91,22 @@ async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry
     .bind(id, leaseId).first<Job>()
   if (!job) return 'done'
   try {
-    const sync = subscription.provider === 'gmail' ? syncGmailAccount
-      : subscription.provider === 'microsoft' ? syncMicrosoftAccount
-      : subscription.provider === 'qq' ? syncQqMailAccount
-      : subscription.provider === 'naver' ? syncNaverMailAccount : syncYandexMailAccount
-    const result = subscription.provider === 'microsoft'
-      ? await syncMicrosoftAccount(env, subscription.account_id, Math.floor(Date.now() / 1000), true)
-      : subscription.provider === 'icloud' || subscription.provider === 'linuxdo'
-        ? await syncExternalMailAccount(env, subscription.provider, subscription.account_id)
-        : await sync(env, subscription.account_id)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const result = subscription.provider === 'gmail'
+      ? await syncGmailAccount(env, subscription.account_id, nowSec, DEFAULT_MAIL_SYNC_LIMIT, true)
+      : subscription.provider === 'microsoft'
+        ? await syncMicrosoftAccount(env, subscription.account_id, nowSec, true)
+        : subscription.provider === 'qq'
+          ? await syncQqMailAccount(env, subscription.account_id, nowSec, DEFAULT_MAIL_SYNC_LIMIT, {}, true)
+          : subscription.provider === 'naver'
+            ? await syncNaverMailAccount(env, subscription.account_id, nowSec, true)
+            : subscription.provider === 'yandex'
+              ? await syncYandexMailAccount(env, subscription.account_id, nowSec, true)
+              : await syncExternalMailAccount(env, subscription.provider, subscription.account_id, nowSec, DEFAULT_MAIL_SYNC_LIMIT, true)
     if (result.status !== 'synced') {
       await env.DB.prepare(
         'UPDATE realtime_jobs SET lease_id = NULL, lease_until = 0, next_attempt_at = ? WHERE subscription_id = ? AND lease_id = ?',
-      ).bind(Date.now() + (result.retryable ? 30_000 : 5000), id, leaseId).run()
+      ).bind(Date.now() + (result.retryable ? 15_000 : 3000), id, leaseId).run()
       return 'retry'
     }
     const indexedAt = Date.now(); const measurementId = crypto.randomUUID()
@@ -92,7 +114,7 @@ async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry
     await env.DB.batch([
       env.DB.prepare(`UPDATE realtime_jobs SET completed_seq = ?, lease_id = NULL, lease_until = 0,
         next_attempt_at = ?, attempts = 0 WHERE subscription_id = ? AND lease_id = ?`)
-        .bind(job.requested_seq, indexedAt + bounded(env.REALTIME_ACCOUNT_MIN_INTERVAL_MS, 3000, 1000, 60_000), id, leaseId),
+        .bind(job.requested_seq, indexedAt + bounded(env.REALTIME_ACCOUNT_MIN_INTERVAL_MS, 1000, 1000, 60_000), id, leaseId),
       env.DB.prepare(`UPDATE realtime_subscriptions SET last_sync_at = ?, last_duration_ms = ?, last_error = '' WHERE id = ?`)
         .bind(indexedAt, duration, id),
       env.DB.prepare(`INSERT INTO realtime_measurements(id, subscription_id, provider, detected_at,
@@ -119,7 +141,7 @@ async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry
   } catch {
     await env.DB.batch([
       env.DB.prepare('UPDATE realtime_jobs SET lease_id = NULL, lease_until = 0, next_attempt_at = ? WHERE subscription_id = ? AND lease_id = ?')
-        .bind(Date.now() + 30_000, id, leaseId),
+        .bind(Date.now() + 15_000, id, leaseId),
       env.DB.prepare("UPDATE realtime_subscriptions SET last_error = 'sync_failed' WHERE id = ?").bind(id),
     ])
     return 'retry'
@@ -128,7 +150,7 @@ async function executeRealtimeJob(env: Env, id: string): Promise<'done' | 'retry
 export async function consumeRealtimeJob(message: Message<MailQueueJob>, env: Env) {
   if (message.body.kind !== 'realtime-sync') return
   const outcome = await runRealtimeJob(env, message.body.subscriptionId)
-  if (outcome === 'retry' && message.attempts < 3) message.retry({ delaySeconds: 5 * message.attempts })
+  if (outcome === 'retry' && message.attempts < 3) message.retry({ delaySeconds: Math.min(3, message.attempts) })
   else message.ack() // Persisted pending work is recovered by Cron even after queue retries.
 }
 export async function recoverRealtimeJobs(env: Env) {

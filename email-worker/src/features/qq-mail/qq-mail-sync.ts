@@ -20,11 +20,11 @@ import type { QqMailAccount, QqMailMessageMetadata } from './qq-mail-types'
 import type { Env, MailQueueJob, MailSyncLimit, QqMailSyncJob } from '../../app/types'
 
 const INDEX_MESSAGE_LIMIT = 500
-const SYNC_INTERVAL_SECONDS = 5 * 60
+const SYNC_INTERVAL_SECONDS = 2 * 60
 const LEASE_SECONDS = 6 * 60
 const SCHEDULE_BATCH = 50
 
-export type QqMailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean }
+export type QqMailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean; newMessages?: number }
 type QqMailSyncStage = 'claim' | 'load_account' | 'connect' | 'examine' | 'read_index'
   | 'search' | 'fetch_metadata' | 'prepare' | 'persist'
 type QqMailSyncDiagnostics = {
@@ -216,6 +216,7 @@ export async function syncQqMailAccount(
   now = Math.floor(Date.now() / 1000),
   messageLimit: MailSyncLimit = DEFAULT_MAIL_SYNC_LIMIT,
   diagnostics: QqMailSyncDiagnostics = {},
+  fastOnly = false,
 ): Promise<QqMailSyncResult> {
   const startedAt = Date.now()
   let stage: QqMailSyncStage = 'claim'
@@ -257,16 +258,19 @@ export async function syncQqMailAccount(
     stage = 'examine'
     const mailbox = await client.examineInbox()
     const reset = account.uidValidity !== mailbox.uidValidity
+    const incrementalFast = !reset && fastOnly
     stage = 'read_index'
-    const existingUids = reset ? [] : await localUids(env, accountId, mailbox.uidValidity)
+    const existingUids = reset || incrementalFast ? [] : await localUids(env, accountId, mailbox.uidValidity)
     stage = 'search'
     const discovery = reset
       ? { uids: await client.searchLatestUids(mailbox.uidNext, messageLimit), scannedThrough: 0 }
       : await client.searchAfter(account.lastSeenUid, mailbox.uidNext, messageLimit)
-    const fetchUids = selectQqMailFetchUids(existingUids, discovery.uids, messageLimit)
+    const fetchUids = incrementalFast
+      ? discovery.uids.slice(0, messageLimit)
+      : selectQqMailFetchUids(existingUids, discovery.uids, messageLimit)
     stage = 'fetch_metadata'
-    const metadata = await client.fetchMetadata(fetchUids)
-    const missing = reset ? [] : missingQqMailUids(existingUids, metadata)
+    const metadata = fetchUids.length ? await client.fetchMetadata(fetchUids) : []
+    const missing = reset || incrementalFast ? [] : missingQqMailUids(existingUids, metadata)
     const highestUid = reset
       ? Math.max(0, ...discovery.uids, ...metadata.map(({ imapUid }) => imapUid))
       : Math.max(account.lastSeenUid, discovery.scannedThrough)
@@ -284,9 +288,9 @@ export async function syncQqMailAccount(
       'DELETE FROM qq_mail_messages WHERE account_id = ? AND uid_validity = ? AND imap_uid = ?',
     ).bind(accountId, mailbox.uidValidity, uid)))
     const previousLastSeenUid = account.lastSeenUid
+    const hasNew = reset || metadata.some((message) => message.imapUid > previousLastSeenUid)
     const trimScope = JSON.stringify(['qq-mail', accountId])
-    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT,
-      reset || metadata.some((message) => message.imapUid > previousLastSeenUid))
+    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT, hasNew)
     if (trimNeeded) {
       statements.push(env.DB.prepare(
         `DELETE FROM qq_mail_messages
@@ -341,8 +345,10 @@ export async function syncQqMailAccount(
       })
     }
     await extendRealtimeCompensation(env, 'qq', accountId, now)
-    await publishCompensatedIndex(env, 'qq', accountId)
-    return { status: 'synced', retryable: false }
+    if (!incrementalFast || hasNew || missing.length > 0) {
+      await publishCompensatedIndex(env, 'qq', accountId, account.userId)
+    }
+    return { status: 'synced', retryable: false, newMessages: discovery.uids.length }
   } catch (error) {
     let code = qqMailSyncErrorCode(error)
     try {
@@ -399,12 +405,15 @@ export async function consumeQqMailSyncJob(
 ): Promise<void> {
   if (message.body.kind !== 'qq-mail-sync') return
   const limit = parseMailSyncLimit(message.body.limit) ?? DEFAULT_MAIL_SYNC_LIMIT
+  const now = Math.floor(Date.now() / 1000)
+  const fastOnly = message.body.reason === 'scheduled' && Math.floor(now / 120) % 5 !== 0
   const result = await syncQqMailAccount(
     env,
     message.body.accountId,
-    Math.floor(Date.now() / 1000),
+    now,
     limit,
     { reason: message.body.reason, attempt: message.attempts },
+    fastOnly,
   )
   if (result.retryable && message.attempts < 3) {
     message.retry({ delaySeconds: 30 * 2 ** Math.max(0, message.attempts - 1) })

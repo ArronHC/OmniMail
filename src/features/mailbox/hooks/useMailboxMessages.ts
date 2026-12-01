@@ -21,6 +21,7 @@ import { errorMessage } from '../../../shared/api/errorMessage'
 import { t } from '../../../shared/i18n'
 import { bulkMessages, type BulkMessageAction } from '../../messages/model/messageActions'
 import { useMailboxRefresh } from '../../../shared/hooks/useAutoRefresh'
+import { useMailboxRealtimeRefresh } from '../../realtime/useRealtime'
 import { notificationDeepLink } from '../../../shared/mail/notificationDeepLink'
 
 const emptyCounts: MailCounts = { unread: 0, starred: 0, drafts: 0, sent: 0, trash: 0 }
@@ -215,6 +216,7 @@ export function useMailboxMessages({
     detail?.status,
     selectMessage,
   )
+  useMailboxRealtimeRefresh(() => loadMessages(true), refreshEnabled)
 
   async function selectMessage(message: MessageSummary) {
     detailController.current?.abort()

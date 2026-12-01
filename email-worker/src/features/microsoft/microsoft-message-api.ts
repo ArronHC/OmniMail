@@ -12,7 +12,7 @@ import { refreshMicrosoftFolderWithClient } from './microsoft-sync'
 import type { MicrosoftAccountStatus } from './microsoft-types'
 
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
-const FOLDER_REFRESH_INTERVAL_SECONDS = 30
+const FOLDER_REFRESH_INTERVAL_SECONDS = 10
 
 type MicrosoftMessageRow = {
   id: string

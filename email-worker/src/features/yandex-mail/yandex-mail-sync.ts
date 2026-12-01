@@ -11,11 +11,11 @@ import type { Env, MailQueueJob, YandexMailSyncJob } from '../../app/types'
 const INITIAL_MESSAGE_LIMIT = 100
 const INDEX_MESSAGE_LIMIT = 500
 const RECENT_MESSAGE_REFRESH_LIMIT = 20
-const SYNC_INTERVAL_SECONDS = 15 * 60
+const SYNC_INTERVAL_SECONDS = 2 * 60
 const LEASE_SECONDS = 6 * 60
 const SCHEDULE_BATCH = 50
 
-export type YandexMailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean }
+export type YandexMailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean; newMessages?: number }
 
 async function yandexMailClient(email: string, appPassword: string): Promise<YandexMailImapClient> {
   const { YandexMailImapClient } = await import('./yandex-mail-imap')
@@ -160,6 +160,7 @@ export async function syncYandexMailAccount(
   env: Env,
   accountId: string,
   now = Math.floor(Date.now() / 1000),
+  fastOnly = false,
 ): Promise<YandexMailSyncResult> {
   const leaseId = crypto.randomUUID()
   if (!await claimLease(env, accountId, leaseId, now)) {
@@ -173,13 +174,16 @@ export async function syncYandexMailAccount(
     await client.open()
     const mailbox = await client.examineInbox()
     const reset = account.uidValidity !== mailbox.uidValidity
-    const existingUids = reset ? [] : await localUids(env, accountId, mailbox.uidValidity)
+    const incrementalFast = !reset && fastOnly
+    const existingUids = reset || incrementalFast ? [] : await localUids(env, accountId, mailbox.uidValidity)
     const discovery = reset
       ? { uids: await client.searchLatestUids(mailbox.uidNext, INITIAL_MESSAGE_LIMIT), scannedThrough: 0 }
       : await client.searchAfter(account.lastSeenUid, mailbox.uidNext)
-    const fetchUids = selectYandexMailFetchUids(existingUids, discovery.uids)
-    const metadata = await client.fetchMetadata(fetchUids)
-    const missing = reset ? [] : missingYandexMailUids(existingUids, metadata)
+    const fetchUids = incrementalFast
+      ? discovery.uids.slice(0, RECENT_MESSAGE_REFRESH_LIMIT)
+      : selectYandexMailFetchUids(existingUids, discovery.uids)
+    const metadata = fetchUids.length ? await client.fetchMetadata(fetchUids) : []
+    const missing = reset || incrementalFast ? [] : missingYandexMailUids(existingUids, metadata)
     const highestUid = reset
       ? Math.max(0, ...discovery.uids, ...metadata.map(({ imapUid }) => imapUid))
       : Math.max(account.lastSeenUid, discovery.scannedThrough)
@@ -195,9 +199,9 @@ export async function syncYandexMailAccount(
     statements.push(...missing.map((uid) => env.DB.prepare(
       'DELETE FROM yandex_mail_messages WHERE account_id = ? AND uid_validity = ? AND imap_uid = ?',
     ).bind(accountId, mailbox.uidValidity, uid)))
+    const hasNew = reset || metadata.some((message) => message.imapUid > account.lastSeenUid)
     const trimScope = JSON.stringify(['yandex-mail', accountId])
-    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT,
-      reset || metadata.some((message) => message.imapUid > account.lastSeenUid))
+    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT, hasNew)
     if (trimNeeded) {
       statements.push(env.DB.prepare(
         `DELETE FROM yandex_mail_messages
@@ -228,8 +232,10 @@ export async function syncYandexMailAccount(
     await env.DB.batch(statements)
     if (trimNeeded) rememberIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT)
     await extendRealtimeCompensation(env, 'yandex', accountId, now)
-    await publishCompensatedIndex(env, 'yandex', accountId)
-    return { status: 'synced', retryable: false }
+    if (!incrementalFast || hasNew || missing.length > 0) {
+      await publishCompensatedIndex(env, 'yandex', accountId, account.userId)
+    }
+    return { status: 'synced', retryable: false, newMessages: discovery.uids.length }
   } catch (error) {
     const code = await recordFailure(env, accountId, leaseId, error, now)
     console.error('Yandex Mail synchronization failed', { accountId, code })
@@ -252,7 +258,9 @@ export async function consumeYandexMailSyncJob(
   env: Env,
 ): Promise<void> {
   if (message.body.kind !== 'yandex-mail-sync') return
-  const result = await syncYandexMailAccount(env, message.body.accountId)
+  const now = Math.floor(Date.now() / 1000)
+  const fastOnly = message.body.reason === 'scheduled' && Math.floor(now / 120) % 5 !== 0
+  const result = await syncYandexMailAccount(env, message.body.accountId, now, fastOnly)
   if (result.retryable && message.attempts < 3) {
     message.retry({ delaySeconds: 30 * 2 ** Math.max(0, message.attempts - 1) })
   } else {

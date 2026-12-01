@@ -63,7 +63,7 @@ describe('Yandex Mail synchronization policy', () => {
     expect(statements[1].sql).toContain("THEN 'stale_lease'")
     expect(statements.some(({ sql, bindings }) => (
       sql.includes('UPDATE yandex_mail_accounts')
-      && bindings[0] === 1_900
+      && bindings[0] === 1_120
     ))).toBe(true)
   })
 

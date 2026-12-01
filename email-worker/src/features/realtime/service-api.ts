@@ -2,7 +2,7 @@ import type { Env } from '../../app/types'
 import { authenticateService } from './service-auth'
 import { validSubscription } from './types'
 import { credentialVersion, deviceCredential } from './credentials'
-import { receiveRealtimeEvent } from './jobs'
+import { dispatchRealtimeEvent } from './jobs'
 
 async function limitedBody(request: Request) {
   if (!request.body) return ''
@@ -54,10 +54,14 @@ export async function realtimeServiceApi(request: Request, env: Env, _context: E
       if (!['exists', 'reconnected', 'fallback'].includes(String(payload.type))
         || !Number.isSafeInteger(payload.detectedAt) || Number(payload.detectedAt) > Date.now() + 60_000
         || Number(payload.detectedAt) < Date.now() - 3600_000) return json({ error: 'Invalid event' }, 400)
-      const queued = await receiveRealtimeEvent(env, subscription.id, Number(payload.detectedAt))
-      // Queue execution has a longer lifetime than HTTP waitUntil; never hold an
-      // account lease in a task that may be cancelled 30 seconds after this response.
-      return json({ accepted: true, coalesced: !queued }, 202)
+      const outcome = await dispatchRealtimeEvent(env, subscription.id, Number(payload.detectedAt))
+      // Direct fast sync avoids queue latency & operations; fallback to durable Queue on retry/failure.
+      return json({
+        accepted: true,
+        synced: outcome.synced,
+        queued: outcome.queued,
+        coalesced: !outcome.accepted,
+      }, 202)
     }
     if (path === '/api/internal/realtime/status' && request.method === 'POST') {
       if (!['idle', 'fallback', 'connecting', 'backoff', 'authentication_failed'].includes(String(payload.state))) return json({ error: 'Invalid state' }, 400)

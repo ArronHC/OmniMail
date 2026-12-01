@@ -129,7 +129,7 @@ export function NaverMailWorkspace({ enabled, remoteImagesEnabled }: {
     }
   }, [loadAccounts, loadMessages])
 
-  useRealtimeRefresh('naver', accountId, refresh)
+  useRealtimeRefresh('naver', accountId, refresh, enabled && accounts.length > 0)
 
   useEffect(() => {
     void loadAccounts().catch((loadError) => {

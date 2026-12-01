@@ -73,6 +73,7 @@ export async function publicConfig(env: Env) {
 
   return {
     appName: env.APP_NAME || 'OmniMail',
+    updatesAvailable: Boolean(env.REALTIME_UPDATES),
     realtimeAvailable: env.REALTIME_ENABLED === 'true',
     realtimeEnabled: env.REALTIME_ENABLED === 'true' && settings.get('realtime_enabled') === '1',
     setupComplete,

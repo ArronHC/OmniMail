@@ -18,7 +18,7 @@ import { QqMailAccountStore, QqMailStoreError, publicQqMailAccount } from './qq-
 import type { QqMailAccount } from './qq-mail-types'
 import type { Env, SessionUser } from '../../app/types'
 
-const MANUAL_SYNC_INTERVAL_SECONDS = 60
+const MANUAL_SYNC_INTERVAL_SECONDS = 10
 
 export async function listQqMailAccounts(env: Env, user: SessionUser): Promise<Response> {
   try {

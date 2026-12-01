@@ -14,11 +14,11 @@ import type { GmailMessageMetadata } from './gmail-types'
 import type { Env, GmailSyncJob, MailQueueJob, MailSyncLimit } from '../../app/types'
 
 const INDEX_MESSAGE_LIMIT = 500
-const SYNC_INTERVAL_SECONDS = 5 * 60
+const SYNC_INTERVAL_SECONDS = 2 * 60
 const LEASE_SECONDS = 6 * 60
 const SCHEDULE_BATCH = 50
 
-export type GmailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean }
+export type GmailSyncResult = { status: 'synced' | 'skipped'; retryable: boolean; newMessages?: number }
 
 async function gmailClient(email: string, appPassword: string): Promise<GmailImapClient> {
   const { GmailImapClient } = await import('./gmail-imap')
@@ -171,6 +171,7 @@ export async function syncGmailAccount(
   accountId: string,
   now = Math.floor(Date.now() / 1000),
   messageLimit: MailSyncLimit = DEFAULT_MAIL_SYNC_LIMIT,
+  fastOnly = false,
 ): Promise<GmailSyncResult> {
   const leaseId = crypto.randomUUID()
   if (!await claimLease(env, accountId, leaseId, now)) {
@@ -184,13 +185,16 @@ export async function syncGmailAccount(
     await client.open()
     const mailbox = await client.examineInbox()
     const reset = account.uidValidity !== mailbox.uidValidity
-    const existingUids = reset ? [] : await localUids(env, accountId, mailbox.uidValidity)
+    const incrementalFast = !reset && fastOnly
+    const existingUids = reset || incrementalFast ? [] : await localUids(env, accountId, mailbox.uidValidity)
     const discovery = reset
       ? { uids: await client.searchLatestUids(mailbox.uidNext, messageLimit), scannedThrough: 0 }
       : await client.searchAfter(account.lastSeenUid, mailbox.uidNext, messageLimit)
-    const fetchUids = selectGmailFetchUids(existingUids, discovery.uids, messageLimit)
-    const metadata = await client.fetchMetadata(fetchUids)
-    const missing = reset ? [] : missingGmailUids(existingUids, metadata)
+    const fetchUids = incrementalFast
+      ? discovery.uids.slice(0, messageLimit)
+      : selectGmailFetchUids(existingUids, discovery.uids, messageLimit)
+    const metadata = fetchUids.length ? await client.fetchMetadata(fetchUids) : []
+    const missing = reset || incrementalFast ? [] : missingGmailUids(existingUids, metadata)
     const highestUid = Math.max(
       reset ? 0 : account.lastSeenUid,
       discovery.scannedThrough,
@@ -208,9 +212,9 @@ export async function syncGmailAccount(
     statements.push(...missing.map((uid) => env.DB.prepare(
       'DELETE FROM gmail_imap_messages WHERE account_id = ? AND uid_validity = ? AND imap_uid = ?',
     ).bind(accountId, mailbox.uidValidity, uid)))
+    const hasNew = reset || metadata.some((message) => message.imapUid > account.lastSeenUid)
     const trimScope = JSON.stringify(['gmail', accountId])
-    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT,
-      reset || metadata.some((message) => message.imapUid > account.lastSeenUid))
+    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT, hasNew)
     if (trimNeeded) {
       statements.push(env.DB.prepare(
         `DELETE FROM gmail_imap_messages
@@ -240,8 +244,10 @@ export async function syncGmailAccount(
     await env.DB.batch(statements)
     if (trimNeeded) rememberIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT)
     await extendRealtimeCompensation(env, 'gmail', accountId, now)
-    await publishCompensatedIndex(env, 'gmail', accountId)
-    return { status: 'synced', retryable: false }
+    if (!incrementalFast || hasNew || missing.length > 0) {
+      await publishCompensatedIndex(env, 'gmail', accountId, account.userId)
+    }
+    return { status: 'synced', retryable: false, newMessages: discovery.uids.length }
   } catch (error) {
     const code = await recordFailure(env, accountId, leaseId, error, now)
     console.error('Gmail synchronization failed', { accountId, code })
@@ -267,11 +273,14 @@ export async function consumeGmailSyncJob(
 ): Promise<void> {
   if (message.body.kind !== 'gmail-sync') return
   const limit = parseMailSyncLimit(message.body.limit) ?? DEFAULT_MAIL_SYNC_LIMIT
+  const now = Math.floor(Date.now() / 1000)
+  const fastOnly = message.body.reason === 'scheduled' && Math.floor(now / 120) % 5 !== 0
   const result = await syncGmailAccount(
     env,
     message.body.accountId,
-    Math.floor(Date.now() / 1000),
+    now,
     limit,
+    fastOnly,
   )
   if (result.retryable && message.attempts < 3) {
     message.retry({ delaySeconds: 30 * 2 ** Math.max(0, message.attempts - 1) })

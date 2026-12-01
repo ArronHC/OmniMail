@@ -129,7 +129,7 @@ export function GmailWorkspace({ enabled, remoteImagesEnabled }: {
     }
   }, [loadAccounts, loadMessages])
 
-  useRealtimeRefresh('gmail', accountId, refresh)
+  useRealtimeRefresh('gmail', accountId, refresh, enabled && accounts.length > 0)
 
   useEffect(() => { void loadAccounts() }, [loadAccounts])
   useEffect(() => { void loadMessages() }, [loadMessages])

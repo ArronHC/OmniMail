@@ -71,7 +71,7 @@ describe('QQ Mail synchronization policy', () => {
     expect(statements[1].sql).toContain("THEN 'stale_lease'")
     expect(statements[1].sql).toContain('sync_lease_until <= ?')
     expect(statements[1].bindings).toEqual([
-      1_300, 1_000, 1_000, 'qq-account-1', 1_000, 1_000,
+      1_120, 1_000, 1_000, 'qq-account-1', 1_000, 1_000,
     ])
   })
 })

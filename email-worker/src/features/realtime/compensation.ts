@@ -1,5 +1,6 @@
 import type { Env } from '../../app/types'
 import { bounded, PROVIDERS, type Provider, realtimeEnabled } from './types'
+import { publishAccountIndexUpdate } from './publish'
 
 export async function extendRealtimeCompensation(env: Env, provider: Provider, accountId: string, now: number) {
   if (!realtimeEnabled(env)) return
@@ -22,17 +23,14 @@ export async function restoreOfflineCompensation(env: Env, now: number) {
         SELECT 1 FROM settings WHERE key='realtime_enabled' AND value='1'
       ) LIMIT 100`).bind(Number(realtimeEnabled(env)), now - 120).all<{ provider: Provider; account_id: string }>()
   for (const row of results) await env.DB.prepare(`UPDATE ${PROVIDERS[row.provider].table}
-    SET next_sync_at = ? WHERE id = ? AND next_sync_at > ?`).bind(now, row.account_id, now + 300).run()
+    SET next_sync_at = ? WHERE id = ? AND next_sync_at > ?`).bind(now, row.account_id, now + 120).run()
 }
 
-export async function publishCompensatedIndex(env: Env, provider: Provider, accountId: string) {
-  if (!realtimeEnabled(env) || !env.REALTIME_UPDATES) return
-  const row = await env.DB.prepare(`SELECT s.user_id FROM realtime_subscriptions s
-    JOIN users u ON u.id=s.user_id AND u.status='active' AND u.deleted_at IS NULL
-    WHERE s.provider=? AND s.account_id=? AND s.enabled=1
-      AND EXISTS (SELECT 1 FROM settings WHERE key='realtime_enabled' AND value='1')`).bind(provider, accountId).first<{user_id: string}>()
-  if (!row) return
-  await env.REALTIME_UPDATES.get(env.REALTIME_UPDATES.idFromName(row.user_id)).fetch('https://updates.internal/publish', {
-    method: 'POST', body: JSON.stringify({type: 'indexed', provider, accountId, indexedAt: Date.now()})
-  }).catch(() => undefined)
+export async function publishCompensatedIndex(
+  env: Env,
+  provider: Provider,
+  accountId: string,
+  userId?: string,
+) {
+  await publishAccountIndexUpdate(env, provider, accountId, userId)
 }

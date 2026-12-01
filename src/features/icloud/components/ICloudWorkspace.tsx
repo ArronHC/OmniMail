@@ -36,6 +36,7 @@ import '../../../shared/ui/mail-workspace/styles/scope-switcher.css'
 import '../../../shared/ui/mail-workspace/styles/workspace.css'
 import { clearICloudAccountCache, type ICloudMailFolder } from '../model/icloudMailCache'
 import { useICloudFolderMail } from '../model/useICloudFolderMail'
+import { useRealtimeRefresh } from '../../realtime/useRealtime'
 import { parseICloudSender } from '../../../shared/mail/sender'
 import { t } from '../../../shared/i18n'
 import { notificationDeepLink } from '../../../shared/mail/notificationDeepLink'
@@ -96,6 +97,7 @@ export function ICloudWorkspace({ userId, enabled, remoteImagesEnabled }: {
   const mailAccountId = enabled && selected && (!selectedAlias || selected.hasAppPassword) ? selected.id : ''
   const mail = useICloudFolderMail({ userId, accountId: mailAccountId, folder, alias: selectedAlias, query: searchQuery })
   const { messages, method, syncing, listError, opened, openMessage, closeMessage, refresh } = mail
+  useRealtimeRefresh('icloud', selectedId, refresh, enabled && Boolean(selected?.hasAppPassword) && folder === 'inbox')
   const openDeepLinkMessage = useEffectEvent((message: ICloudMessage) => void openMessage(message))
   const activeAlias = aliases.find((alias) => alias.email === selectedAlias)
   const activeMainAddress = selected?.hasAppPassword && selected.icloudEmail === selectedAlias

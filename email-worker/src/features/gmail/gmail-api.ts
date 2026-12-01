@@ -14,7 +14,7 @@ import type { Env, GmailSyncJob, MailSyncLimit, SessionUser } from '../../app/ty
 
 const VALIDATION_WINDOW_SECONDS = 10 * 60
 const VALIDATION_ATTEMPTS = 5
-const MANUAL_SYNC_INTERVAL_SECONDS = 60
+const MANUAL_SYNC_INTERVAL_SECONDS = 10
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
 type GmailMessageRow = {

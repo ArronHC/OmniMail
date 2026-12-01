@@ -20,11 +20,11 @@ import type {
 
 const INITIAL_MESSAGE_LIMIT = 100
 const INDEX_MESSAGE_LIMIT = 500
-const SYNC_INTERVAL_SECONDS = 5 * 60
+const SYNC_INTERVAL_SECONDS = 2 * 60
 const LEASE_SECONDS = 6 * 60
 const SCHEDULE_BATCH = 50
 
-export type MicrosoftSyncResult = { status: 'synced' | 'skipped'; retryable: boolean }
+export type MicrosoftSyncResult = { status: 'synced' | 'skipped'; retryable: boolean; newMessages?: number }
 
 export function microsoftSyncErrorCode(error: unknown, authMode?: MicrosoftAccount['authMode']): string {
   if (error instanceof MicrosoftTokenError) return error.code
@@ -152,19 +152,20 @@ export async function refreshMicrosoftFolderWithClient(
     Math.max(limit, existing.length),
   )
   const targetUids = remoteUids.slice(-targetCount)
-  const fetchUids = incremental ? [...new Set([
-    ...targetUids.filter((uid) => !existing.includes(uid)), ...targetUids.slice(-20),
-  ])] : targetUids
-  const metadata = await client.fetchMetadata(fetchUids)
-  const missing = missingMicrosoftUids(existing, remoteUids)
+  const existingSet = new Set(existing)
+  const newUids = targetUids.filter((uid) => !existingSet.has(uid))
+  const fetchUids = incremental ? newUids : targetUids
+  const metadata = fetchUids.length ? await client.fetchMetadata(fetchUids) : []
+  const missing = incremental ? [] : missingMicrosoftUids(existing, remoteUids)
   const folder = await env.DB.prepare(
     `SELECT uid_validity FROM microsoft_imap_folders
       WHERE account_id = ? AND path = ? LIMIT 1`,
   ).bind(accountId, folderPath).first<{ uid_validity: number | null }>()
   if (!folder) throw new MicrosoftStoreError(404, 'folder_not_found', 'Microsoft 文件夹不存在。')
 
+  const uidReset = folder.uid_validity !== null && folder.uid_validity !== mailbox.uidValidity
   const statements: D1PreparedStatement[] = []
-  if (folder.uid_validity !== null && folder.uid_validity !== mailbox.uidValidity) {
+  if (uidReset) {
     statements.push(env.DB.prepare(
       'DELETE FROM microsoft_imap_messages WHERE account_id = ? AND folder_path = ?',
     ).bind(accountId, folderPath))
@@ -183,7 +184,7 @@ export async function refreshMicrosoftFolderWithClient(
   ).bind(accountId, folderPath, mailbox.uidValidity, uid)))
   const trimScope = JSON.stringify(['microsoft', accountId, folderPath])
   const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT,
-    folder.uid_validity !== mailbox.uidValidity || targetUids.some((uid) => !existing.includes(uid)))
+    folder.uid_validity !== mailbox.uidValidity || newUids.length > 0)
   if (trimNeeded) {
     statements.push(env.DB.prepare(
       `DELETE FROM microsoft_imap_messages
@@ -276,15 +277,26 @@ export async function syncMicrosoftAccount(
     account = await microsoftAccountForSync(env, accountId)
     if (!account) throw new MicrosoftStoreError(404, 'account_not_found', 'Microsoft 账号不存在。')
     client = await openMicrosoftClient(env, account)
-    const folders = await client.listFolders()
-    await renewAccountSyncLease(env.DB, 'microsoft_imap_accounts', accountId, leaseId)
-    await saveMicrosoftFolders(env, accountId, folders, now)
-    const inbox = folders.find(({ path }) => path.toUpperCase() === 'INBOX')
-    if (!inbox) throw new MicrosoftStoreError(502, 'inbox_unavailable', 'Microsoft INBOX 不可用。')
-    await refreshMicrosoftFolderWithClient(
+    let inboxPath = ''
+    if (incremental) {
+      const storedInbox = await env.DB.prepare(
+        `SELECT path FROM microsoft_imap_folders
+          WHERE account_id = ? AND UPPER(path) = 'INBOX' LIMIT 1`,
+      ).bind(accountId).first<{ path: string }>()
+      inboxPath = storedInbox?.path ?? ''
+    }
+    if (!inboxPath) {
+      const folders = await client.listFolders()
+      await renewAccountSyncLease(env.DB, 'microsoft_imap_accounts', accountId, leaseId)
+      await saveMicrosoftFolders(env, accountId, folders, now)
+      const inbox = folders.find(({ path }) => path.toUpperCase() === 'INBOX')
+      if (!inbox) throw new MicrosoftStoreError(502, 'inbox_unavailable', 'Microsoft INBOX 不可用。')
+      inboxPath = inbox.path
+    }
+    const refreshed = await refreshMicrosoftFolderWithClient(
       env,
       accountId,
-      inbox.path,
+      inboxPath,
       INITIAL_MESSAGE_LIMIT,
       client,
       now,
@@ -299,8 +311,10 @@ export async function syncMicrosoftAccount(
         WHERE id = ? AND sync_lease_id = ?`,
     ).bind(now, now + SYNC_INTERVAL_SECONDS, now, accountId, leaseId).run()
     await extendRealtimeCompensation(env, 'microsoft', accountId, now)
-    await publishCompensatedIndex(env, 'microsoft', accountId)
-    return { status: 'synced', retryable: false }
+    if (!incremental || refreshed.indexed > 0) {
+      await publishCompensatedIndex(env, 'microsoft', accountId, account.userId)
+    }
+    return { status: 'synced', retryable: false, newMessages: refreshed.indexed }
   } catch (error) {
     const code = await recordFailure(env, accountId, leaseId, error, account?.authMode, now)
     return {
@@ -322,7 +336,9 @@ export async function consumeMicrosoftSyncJob(
   env: Env,
 ): Promise<void> {
   if (message.body.kind !== 'microsoft-sync') return
-  const result = await syncMicrosoftAccount(env, message.body.accountId)
+  const now = Math.floor(Date.now() / 1000)
+  const incremental = message.body.reason === 'scheduled' && Math.floor(now / 120) % 5 !== 0
+  const result = await syncMicrosoftAccount(env, message.body.accountId, now, incremental)
   if (result.retryable && message.attempts < 3) {
     message.retry({ delaySeconds: 30 * 2 ** Math.max(0, message.attempts - 1) })
   } else {

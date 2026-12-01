@@ -52,7 +52,7 @@ describe('Gmail synchronization policy', () => {
     expect(statements[0].sql).toContain("OR status = 'syncing'")
     expect(statements[1].sql).toContain("THEN 'stale_lease'")
     expect(statements[1].bindings).toEqual([
-      1_300, 1_000, 1_000, 'gmail-account-1', 1_000, 1_000,
+      1_120, 1_000, 1_000, 'gmail-account-1', 1_000, 1_000,
     ])
   })
 })

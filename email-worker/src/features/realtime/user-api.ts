@@ -3,8 +3,26 @@ import type { AppContext } from '../../app/context'
 import { bounded, PROVIDERS, provider, realtimeEnabled, validSubscription } from './types'
 import { publicDeviceKey } from './credentials'
 import { receiveRealtimeEvent } from './jobs'
+import { checkActiveProviderAccounts } from './active-check'
 
 export const realtimeRoutes = new Hono<AppContext>()
+realtimeRoutes.get('/updates', async (c) => {
+  if (!c.env.REALTIME_UPDATES) return c.json({ error: 'Updates binding unavailable' }, 503)
+  c.header('Cache-Control', 'no-store')
+  const stub = c.env.REALTIME_UPDATES.get(c.env.REALTIME_UPDATES.idFromName(c.get('user').id))
+  return stub.fetch(c.req.raw)
+})
+realtimeRoutes.post('/check', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null)
+  if (!body || !provider(body.provider)) return c.json({ error: 'Invalid provider' }, 400)
+  const accountId = typeof body.accountId === 'string' && body.accountId.trim()
+    ? body.accountId.trim()
+    : undefined
+  if (accountId && accountId.length > 80) return c.json({ error: 'Invalid account' }, 400)
+  const result = await checkActiveProviderAccounts(c.env, c.get('user').id, body.provider, accountId)
+  return c.json(result)
+})
 realtimeRoutes.use('*', async (c, next) => {
   if (!realtimeEnabled(c.env)) return c.json({ enabled: false, error: 'Realtime sync is disabled' }, 404)
   c.header('Cache-Control', 'no-store')
@@ -13,11 +31,6 @@ realtimeRoutes.use('*', async (c, next) => {
 realtimeRoutes.get('/config', async (c) => {
   const settings = await c.env.DB.prepare("SELECT value FROM settings WHERE key = 'realtime_enabled'").first<{ value: string }>()
   return c.json({ enabled: settings?.value === '1' })
-})
-realtimeRoutes.get('/updates', async (c) => {
-  if (!c.env.REALTIME_UPDATES) return c.json({ error: 'Updates binding unavailable' }, 503)
-  const stub = c.env.REALTIME_UPDATES.get(c.env.REALTIME_UPDATES.idFromName(c.get('user').id))
-  return stub.fetch(c.req.raw)
 })
 realtimeRoutes.get('/devices', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT id, name, enabled, last_seen_at FROM realtime_devices ORDER BY created_at LIMIT 100').all()

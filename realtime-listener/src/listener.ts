@@ -11,8 +11,8 @@ export type ImapFactory = (credential: Credential) => ImapFlow
 const defaultFactory: ImapFactory = (c) => new ImapFlow({
   host: c.host, port: c.port, secure: true, auth: { user: c.email, ...c.auth },
   logger: false, emitLogs: false, disableCompression: true,
-  connectionTimeout: 30_000, greetingTimeout: 15_000, socketTimeout: 30 * 60_000,
-  maxIdleTime: 25 * 60_000, tls: { rejectUnauthorized: true },
+  connectionTimeout: 30_000, greetingTimeout: 15_000, socketTimeout: 10 * 60_000,
+  maxIdleTime: 5 * 60_000, tls: { rejectUnauthorized: true },
 })
 type Entry = {
   account: ManifestAccount; client?: ImapFlow; stopped: boolean; connecting: boolean
@@ -69,21 +69,24 @@ export class ListenerManager {
         entry.client = undefined; this.metrics.disconnects++
         this.retry(entry, false)
       })
-      client.on('exists', () => this.notify(entry, 'exists'))
+      client.on('exists', (data?: { count?: number; prevCount?: number }) => {
+        if (data && typeof data.count === 'number' && typeof data.prevCount === 'number' && data.count <= data.prevCount) return
+        this.notify(entry, 'exists')
+      })
       await client.connect()
       if (entry.stopped) { client.close(); return }
       await client.mailboxOpen('INBOX', { readOnly: true })
       entry.idle = client.capabilities.has('IDLE')
-      if (entry.idle) void client.idle().catch(() => client.close())
+      if (entry.idle) void this.keepIdle(entry, client)
       entry.attempt = 0; this.metrics.connections++
       this.log({ event: 'connected', account: entry.account.id, provider: entry.account.provider, idle: entry.idle })
       await this.api.status(entry.account, entry.idle ? 'idle' : 'fallback').catch(() => undefined)
       this.notify(entry, 'reconnected') // Catch up arrivals while disconnected; Worker owns UID cursor.
       entry.heartbeat = setInterval(() => {
         if (entry.stopped) return
-        if (entry.idle) void client.noop().then(() => client.idle()).catch(() => client.close())
+        if (entry.idle) void client.noop().catch(() => client.close())
         else this.notify(entry, 'fallback')
-      }, (entry.idle ? 300 : this.options.fallbackSeconds) * 1000)
+      }, (entry.idle ? 120 : this.options.fallbackSeconds) * 1000)
       // A Microsoft access token is never refreshed on the VPS. Reconnect using Worker-issued credentials.
       if (credential.tokenExpiresAt) entry.tokenTimer = setTimeout(() => client.close(), Math.max(5000, credential.tokenExpiresAt - Date.now() - 90_000))
     } catch (error) {
@@ -95,6 +98,21 @@ export class ListenerManager {
       await this.api.status(entry.account, authentication ? 'authentication_failed' : 'backoff').catch(() => undefined)
       this.retry(entry, authentication)
     } finally { entry.connecting = false }
+  }
+  private async keepIdle(entry: Entry, client: ImapFlow) {
+    while (!entry.stopped && !this.stopped && entry.client === client && entry.idle) {
+      const started = Date.now()
+      try {
+        await client.idle()
+      } catch {
+        if (entry.client === client) client.close()
+        return
+      }
+      if (entry.stopped || this.stopped || entry.client !== client) return
+      // Guard against tight loops if server/mock resolves idle() immediately.
+      const pause = Date.now() - started < 1000 ? 1000 : 100
+      await new Promise((resolve) => setTimeout(resolve, pause))
+    }
   }
   private retry(entry: Entry, authentication: boolean) {
     if (entry.stopped || this.stopped || entry.timer) return

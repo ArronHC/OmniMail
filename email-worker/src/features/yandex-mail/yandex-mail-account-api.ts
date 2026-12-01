@@ -18,7 +18,7 @@ import { YandexMailAccountStore, YandexMailStoreError, publicYandexMailAccount }
 import type { YandexMailAccount } from './yandex-mail-types'
 import type { Env, SessionUser } from '../../app/types'
 
-const MANUAL_SYNC_INTERVAL_SECONDS = 60
+const MANUAL_SYNC_INTERVAL_SECONDS = 10
 
 export async function listYandexMailAccounts(env: Env, user: SessionUser): Promise<Response> {
   try {

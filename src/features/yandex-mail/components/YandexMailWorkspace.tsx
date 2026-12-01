@@ -134,7 +134,7 @@ export function YandexMailWorkspace({ enabled, remoteImagesEnabled }: {
     }
   }, [loadAccounts, loadMessages])
 
-  useRealtimeRefresh('yandex', accountId, refresh)
+  useRealtimeRefresh('yandex', accountId, refresh, enabled && accounts.length > 0)
 
   useEffect(() => {
     void loadAccounts().catch((loadError) => {

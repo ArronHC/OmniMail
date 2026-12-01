@@ -267,13 +267,46 @@ describe('realtime final recovery verification', () => {
     expect(await runRealtimeJob(environment(), 'realtime-sub')).toBe('done')
     expect(open).toHaveBeenCalledTimes(1)
   })
-  it('accepts an event durably without running a cancellable HTTP-background sync', async () => {
+  it('dispatches realtime events directly without waitUntil and falls back to queue when busy', async () => {
     const waitUntil = vi.fn()
     const request = await signed('/api/internal/realtime/events',{subscriptionId:'realtime-sub',generation:1,type:'exists',detectedAt:Date.now()})
-    expect((await realtimeServiceApi(request, environment(), {waitUntil} as unknown as ExecutionContext)).status).toBe(202)
-    expect(queueSend).toHaveBeenCalled()
+    const response = await realtimeServiceApi(request, environment(), {waitUntil} as unknown as ExecutionContext)
+    expect(response.status).toBe(202)
+    expect(await response.json()).toMatchObject({ accepted: true, synced: true, queued: false })
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(queueSend).not.toHaveBeenCalled()
     expect(waitUntil).not.toHaveBeenCalled()
-    expect(open).not.toHaveBeenCalled()
+
+    // When the account lease is busy, fallback to durable Queue automatically.
+    await env.DB.prepare("UPDATE gmail_imap_accounts SET sync_lease_id='busy',sync_lease_until=? WHERE id='realtime-gmail'").bind(Math.floor(Date.now()/1000)+60).run()
+    await env.DB.prepare("UPDATE realtime_jobs SET next_attempt_at=0 WHERE subscription_id='realtime-sub'").run()
+    const busyReq = await signed('/api/internal/realtime/events',{subscriptionId:'realtime-sub',generation:1,type:'exists',detectedAt:Date.now()})
+    const busyRes = await realtimeServiceApi(busyReq, environment(), {waitUntil} as unknown as ExecutionContext)
+    expect(busyRes.status).toBe(202)
+    expect(await busyRes.json()).toMatchObject({ accepted: true, synced: false, queued: true })
+    expect(queueSend).toHaveBeenCalledTimes(1)
+    expect(waitUntil).not.toHaveBeenCalled()
+  })
+
+  it('allows WebSocket updates and active fast checks even when VPS realtime switch is disabled', async () => {
+    const app = new Hono<AppContext>()
+    app.use('*', async (c, next) => { c.set('user', { id: 'realtime-user', role: 'user' } as SessionUser); await next() })
+    app.route('/api/realtime', realtimeRoutes)
+    const noVpsEnv: Env = { ...environment(), REALTIME_ENABLED: 'false' }
+
+    const wsResponse = await app.request('https://mail.example.com/api/realtime/updates', { headers: { Upgrade: 'websocket' } }, noVpsEnv)
+    expect(wsResponse.status).toBe(101)
+    wsResponse.webSocket!.accept()
+    wsResponse.webSocket!.close()
+
+    const checkResponse = await app.request('/api/realtime/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'gmail', accountId: 'realtime-gmail' }),
+    }, noVpsEnv)
+    expect(checkResponse.status).toBe(200)
+    expect(await checkResponse.json()).toEqual({ checked: 1, synced: 1, newMessages: 1 })
+    expect(open).toHaveBeenCalledTimes(1)
   })
 })
 

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMailListScroll } from '../../../shared/ui/mail-workspace/hooks/useMailListScroll'
+import { useRealtimeRefresh } from '../../realtime/useRealtime'
 import { useMessageReaderScroll } from '../../../shared/ui/mail-workspace/hooks/useMessageReaderScroll'
 import { api, type LinuxDoMailAccount, type LinuxDoMailMessage } from '../../../shared/api'
 import { errorMessage } from '../../../shared/api/errorMessage'
@@ -206,6 +207,7 @@ export function LinuxDoMailWorkspace({ remoteImagesEnabled, canSend }: {
     }
   }, [account, folder, query])
 
+  useRealtimeRefresh('linuxdo', account?.id || '', loadMessages, Boolean(account) && folder === 'inbox')
   useEffect(() => { void loadAccount() }, [loadAccount])
   useEffect(() => { if (account) void loadMessages() }, [account, loadMessages])
   useEffect(() => () => { inboxController.current?.abort(); messageController.current?.abort() }, [])

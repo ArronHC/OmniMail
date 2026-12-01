@@ -1,3 +1,4 @@
+import { extendRealtimeCompensation, publishCompensatedIndex } from '../realtime/compensation'
 import { canonicalMailFlags, changedIndexFields, needsIndexTrim, rememberIndexTrim } from '../../platform/imap/index-writes'
 import { ImapConnectionError } from '../../platform/imap/imap-errors'
 import {
@@ -12,12 +13,12 @@ import { linuxDoMailCredentialsReady } from '../linux-do-mail/linux-do-mail-cred
 import type { Env, MailQueueJob, MailSyncLimit } from '../../app/types'
 
 const INDEX_MESSAGE_LIMIT = 200
-const SYNC_INTERVAL_SECONDS = 5 * 60
+const SYNC_INTERVAL_SECONDS = 2 * 60
 const LEASE_SECONDS = 6 * 60
 const SCHEDULE_BATCH = 50
 
 type ExternalSource = 'icloud' | 'linuxdo'
-type SyncResult = { status: 'synced' | 'skipped'; retryable: boolean }
+type SyncResult = { status: 'synced' | 'skipped'; retryable: boolean; newMessages?: number }
 type ExternalAccount = {
   id: string
   userId: string
@@ -196,6 +197,7 @@ export async function syncExternalMailAccount(
   accountId: string,
   now = Math.floor(Date.now() / 1000),
   messageLimit: MailSyncLimit = DEFAULT_MAIL_SYNC_LIMIT,
+  fastOnly = false,
 ): Promise<SyncResult> {
   const leaseId = crypto.randomUUID()
   if (!await claimLease(env, source, accountId, leaseId, now)) {
@@ -215,17 +217,20 @@ export async function syncExternalMailAccount(
     await client.open()
     const mailbox = await client.examineInbox()
     const reset = account.uidValidity !== mailbox.uidValidity
-    const existing = reset ? [] : await localUids(env, source, accountId, mailbox.uidValidity)
+    const incrementalFast = !reset && fastOnly
+    const existing = reset || incrementalFast ? [] : await localUids(env, source, accountId, mailbox.uidValidity)
     const discovery = reset
       ? { uids: await client.searchLatestUids(mailbox.uidNext, messageLimit), scannedThrough: 0 }
       : await client.searchAfter(account.lastSeenUid, mailbox.uidNext, messageLimit)
-    const fetchUids = [...new Set([
-      ...existing.slice(0, RECENT_MESSAGE_REFRESH_LIMIT),
-      ...discovery.uids.slice(0, messageLimit),
-    ])].sort((left, right) => left - right)
-    const metadata = await client.fetchMetadata(fetchUids)
+    const fetchUids = incrementalFast
+      ? discovery.uids.slice(0, messageLimit)
+      : [...new Set([
+          ...existing.slice(0, RECENT_MESSAGE_REFRESH_LIMIT),
+          ...discovery.uids.slice(0, messageLimit),
+        ])].sort((left, right) => left - right)
+    const metadata = fetchUids.length ? await client.fetchMetadata(fetchUids) : []
     const fetched = new Set(metadata.map(({ imapUid }) => imapUid))
-    const missing = reset ? [] : existing.filter((uid) => !fetched.has(uid))
+    const missing = reset || incrementalFast ? [] : existing.filter((uid) => !fetched.has(uid))
     const statements: D1PreparedStatement[] = []
     if (reset) statements.push(env.DB.prepare(
       `DELETE FROM ${table(source, 'messages')} WHERE account_id = ?`,
@@ -236,9 +241,9 @@ export async function syncExternalMailAccount(
     statements.push(...missing.map((uid) => env.DB.prepare(
       `DELETE FROM ${table(source, 'messages')} WHERE account_id = ? AND uid_validity = ? AND imap_uid = ?`,
     ).bind(accountId, mailbox.uidValidity, uid)))
+    const hasNew = reset || metadata.some((message) => message.imapUid > account.lastSeenUid)
     const trimScope = JSON.stringify([source, accountId])
-    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT,
-      reset || metadata.some((message) => message.imapUid > account.lastSeenUid))
+    const trimNeeded = needsIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT, hasNew)
     if (trimNeeded) {
       statements.push(env.DB.prepare(
         `DELETE FROM ${table(source, 'messages')}
@@ -267,7 +272,11 @@ export async function syncExternalMailAccount(
     ))
     await env.DB.batch(statements)
     if (trimNeeded) rememberIndexTrim(env.DB, trimScope, INDEX_MESSAGE_LIMIT)
-    return { status: 'synced', retryable: false }
+    await extendRealtimeCompensation(env, source, accountId, now)
+    if (!incrementalFast || hasNew || missing.length > 0) {
+      await publishCompensatedIndex(env, source, accountId, account.userId)
+    }
+    return { status: 'synced', retryable: false, newMessages: discovery.uids.length }
   } catch (error) {
     const code = await recordFailure(env, source, accountId, leaseId, error, now)
     console.error(`${source} mail synchronization failed`, { accountId, code })
@@ -288,12 +297,15 @@ export async function consumeExternalMailSyncJob(
   env: Env,
 ): Promise<void> {
   if (message.body.kind !== 'icloud-sync' && message.body.kind !== 'linuxdo-mail-sync') return
+  const now = Math.floor(Date.now() / 1000)
+  const fastOnly = message.body.reason === 'scheduled' && Math.floor(now / 120) % 5 !== 0
   const result = await syncExternalMailAccount(
     env,
     message.body.kind === 'icloud-sync' ? 'icloud' : 'linuxdo',
     message.body.accountId,
-    Math.floor(Date.now() / 1000),
+    now,
     message.body.limit ?? DEFAULT_MAIL_SYNC_LIMIT,
+    fastOnly,
   )
   if (result.retryable && message.attempts < 3) message.retry({
     delaySeconds: 30 * 2 ** Math.max(0, message.attempts - 1),

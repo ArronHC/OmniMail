@@ -18,9 +18,9 @@ function secretFile(name: string) {
 const api = new WorkerApi(process.env.OMNIMAIL_ORIGIN || '', process.env.DEVICE_KEY_ID || '', secretFile('SERVICE_KEY_FILE'), createPrivateKey({ key: secretFile('DEVICE_PRIVATE_KEY_FILE'), passphrase: secretFile('DEVICE_PASSPHRASE_FILE') }))
 const options = {
   maxConnections: number('MAX_CONNECTIONS', 20, 1, 100),
-  fallbackSeconds: number('FALLBACK_SECONDS', 300, 60, 3600),
+  fallbackSeconds: number('FALLBACK_SECONDS', 60, 30, 3600),
   reconcileSeconds: number('RECONCILE_SECONDS', 60, 30, 300),
-  debounceMs: number('EVENT_DEBOUNCE_MS', 250, 100, 3000),
+  debounceMs: number('EVENT_DEBOUNCE_MS', 150, 50, 3000),
 }
 const manager = new ListenerManager(api, options)
 await manager.reconcile()

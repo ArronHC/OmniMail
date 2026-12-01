@@ -275,4 +275,72 @@ describe('mail helpers', () => {
 
     expect(bucket.delete).toHaveBeenCalledWith(['bodies/message-1.json'])
   })
+
+  it('parses small inbound messages inline without queueing and publishes a realtime update', async () => {
+    const rawMessage = [
+      'From: Sender <sender@example.net>',
+      'To: owner@example.com',
+      'Subject: Verification Code',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Your code is 123456',
+    ].join('\r\n')
+    const statements: Array<{ sql: string; bindings: unknown[] }> = []
+    const db = {
+      prepare(sql: string) {
+        const entry = { sql, bindings: [] as unknown[] }
+        statements.push(entry)
+        const statement = {
+          bind(...bindings: unknown[]) {
+            entry.bindings = bindings
+            return statement
+          },
+          first: async () => sql.includes('FROM mailboxes mb')
+            ? { address: 'owner@example.com', user_id: 'owner-1', generation: 'g1', expired: 0 }
+            : null,
+          run: async () => ({ meta: { changes: 1 } }),
+        }
+        return statement
+      },
+      batch: vi.fn().mockResolvedValue([]),
+    }
+    const queue = { send: vi.fn().mockResolvedValue(undefined) }
+    const bucket = {
+      put: vi.fn().mockResolvedValue(undefined),
+      delete: vi.fn().mockResolvedValue(undefined),
+    }
+    const publishFetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    const realtimeUpdates = {
+      idFromName: vi.fn((name: string) => name),
+      get: vi.fn(() => ({ fetch: publishFetch })),
+    }
+    const message = {
+      to: 'owner@example.com',
+      from: 'sender@example.net',
+      rawSize: rawMessage.length,
+      raw: new Response(rawMessage).body,
+      headers: new Headers({ subject: 'Verification Code', 'message-id': '<inline@example.net>' }),
+      setReject: vi.fn(),
+    }
+
+    await receiveEmail(message as unknown as ForwardableEmailMessage, {
+      DB: db,
+      MAIL_QUEUE: queue,
+      MAIL_BUCKET: bucket,
+      REALTIME_UPDATES: realtimeUpdates,
+      SUPER_ADMIN_EMAIL: 'owner@example.com',
+    } as unknown as Env)
+
+    expect(message.setReject).not.toHaveBeenCalled()
+    expect(queue.send).not.toHaveBeenCalled()
+    expect(db.batch).toHaveBeenCalledTimes(1)
+    expect(realtimeUpdates.idFromName).toHaveBeenCalledWith('owner-1')
+    expect(publishFetch).toHaveBeenCalledTimes(1)
+    const published = JSON.parse(String(publishFetch.mock.calls[0][1].body))
+    expect(published).toMatchObject({
+      type: 'mailbox_updated',
+      mailboxAddress: 'owner@example.com',
+      status: 'ready',
+    })
+  })
 })

@@ -122,7 +122,7 @@ export function MicrosoftWorkspace({ enabled, remoteImagesEnabled }: {
     catch (refreshError) { setError(errorMessage(refreshError)) }
   }, [loadAccounts, loadFolders, loadMessages])
 
-  useRealtimeRefresh('microsoft', accountId, refresh)
+  useRealtimeRefresh('microsoft', accountId, refresh, enabled && accounts.length > 0)
 
   useEffect(() => { void loadAccounts().catch((loadError) => setError(errorMessage(loadError))) }, [loadAccounts])
   useEffect(() => { void loadFolders() }, [loadFolders])

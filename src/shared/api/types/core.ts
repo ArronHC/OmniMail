@@ -1,6 +1,7 @@
 export type Folder = 'inbox' | 'starred' | 'drafts' | 'sent' | 'trash'
 
 export interface AppConfig {
+  updatesAvailable?: boolean
   realtimeEnabled?: boolean
   realtimeAvailable?: boolean
   appName: string

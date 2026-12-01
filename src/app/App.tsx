@@ -65,7 +65,7 @@ function Mailbox({
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [availableVersion, setAvailableVersion] = useState('')
-  useRealtimeConnection(Boolean(config.realtimeEnabled), user.id)
+  useRealtimeConnection(Boolean(config.updatesAvailable || config.realtimeEnabled), user.id)
   const mailListScroll = useMailListScroll()
   const draftEditor = useDraftEditor()
   const [deploymentWizardOpen, setDeploymentWizardOpen] = useState(() => deploymentGuideUnseen(user))

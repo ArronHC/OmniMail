@@ -18,7 +18,7 @@ import { NaverMailAccountStore, NaverMailStoreError, publicNaverMailAccount } fr
 import type { NaverMailAccount } from './naver-mail-types'
 import type { Env, SessionUser } from '../../app/types'
 
-const MANUAL_SYNC_INTERVAL_SECONDS = 60
+const MANUAL_SYNC_INTERVAL_SECONDS = 10
 
 export async function listNaverMailAccounts(env: Env, user: SessionUser): Promise<Response> {
   try {

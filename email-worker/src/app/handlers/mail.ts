@@ -17,6 +17,8 @@ import { consumeNaverMailSyncJob } from '../../features/naver-mail/naver-mail-sy
 import { consumeYandexMailSyncJob } from '../../features/yandex-mail/yandex-mail-sync'
 import { consumeExternalMailSyncJob } from '../../features/external-mail/external-mail-sync'
 import { consumeRealtimeJob } from '../../features/realtime/jobs'
+import { publishMailboxUpdate } from '../../features/realtime/publish'
+import { enqueuePendingNotifications } from '../../features/telegram/telegram-delivery'
 import type { Env, MailQueueJob, MessageRow, ParseJob, StoredBody } from '../types'
 
 type ParsedAddress = {
@@ -26,6 +28,7 @@ type ParsedAddress = {
 
 const UNASSIGNED_MAILBOX = '__unassigned__@omnimail.invalid'
 export const MAX_INBOUND_MESSAGE_BYTES = 20 * 1024 * 1024
+export const MAX_INLINE_PARSE_BYTES = 256 * 1024
 
 function normalizeAddress(value: string): string {
   return value.trim().toLowerCase()
@@ -237,7 +240,40 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Env): 
       console.error('Unable to archive incoming message', error)
     }
 
-    await env.MAIL_QUEUE.send({ kind: 'parse', messageId: id })
+    let parsedInline = false
+    if (raw.byteLength <= MAX_INLINE_PARSE_BYTES) {
+      try {
+        await parseRawMessage({
+          id,
+          mailbox_address: mailbox.address,
+          sender_address: normalizeAddress(message.from),
+          subject,
+          received_at: now,
+          size: message.rawSize,
+          user_id: mailbox.userId,
+        }, raw, env)
+        parsedInline = true
+      } catch (inlineError) {
+        if (isD1QuotaError(inlineError)) throw inlineError
+        console.warn('Inline parse failed, falling back to queue', inlineError)
+      }
+    }
+
+    if (parsedInline) {
+      await publishMailboxUpdate(env, mailbox.userId, {
+        messageId: id,
+        mailboxAddress: mailbox.address,
+        status: 'ready',
+      })
+      await enqueuePendingNotifications(env).catch(() => undefined)
+    } else {
+      await env.MAIL_QUEUE.send({ kind: 'parse', messageId: id })
+      await publishMailboxUpdate(env, mailbox.userId, {
+        messageId: id,
+        mailboxAddress: mailbox.address,
+        status: 'processing',
+      })
+    }
   } catch (error) {
     if (inserted) {
       await env.DB.prepare(
@@ -254,19 +290,13 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Env): 
   }
 }
 
-export async function parseMessage(job: ParseJob, env: Env): Promise<void> {
-  const record = await env.DB.prepare(
-    `SELECT m.* FROM messages m JOIN mailboxes mb ON mb.address = m.mailbox_address
-      WHERE m.id = ? AND mb.cleanup_job_id IS NULL
-        AND (mb.expires_at IS NULL OR mb.expires_at > unixepoch())`,
-  ).bind(job.messageId).first<MessageRow>()
-  if (!record || record.status === 'ready' || record.status === 'sent') return
-  if (!record.raw_key) throw new Error('Raw message key is missing')
+type ParseTarget = Pick<
+  MessageRow,
+  'id' | 'mailbox_address' | 'sender_address' | 'subject' | 'received_at' | 'size'
+> & { user_id?: string }
 
-  const raw = await env.MAIL_BUCKET.get(record.raw_key)
-  if (!raw) throw new Error('Raw message object is missing')
-
-  const parsed = await PostalMime.parse(await raw.arrayBuffer())
+async function parseRawMessage(record: ParseTarget, rawBuffer: ArrayBuffer, env: Env): Promise<void> {
+  const parsed = await PostalMime.parse(rawBuffer)
   const text = parsed.text?.trim() || stripHtml(parsed.html ?? '').replace(/\s+/g, ' ').trim()
   const html = parsed.html?.trim() ?? ''
   const bodyKey = `bodies/${record.id}.json`
@@ -382,6 +412,27 @@ export async function parseMessage(job: ParseJob, env: Env): Promise<void> {
   }
 }
 
+export async function parseMessage(job: ParseJob, env: Env): Promise<void> {
+  const record = await env.DB.prepare(
+    `SELECT m.*, mb.user_id FROM messages m JOIN mailboxes mb ON mb.address = m.mailbox_address
+      WHERE m.id = ? AND mb.cleanup_job_id IS NULL
+        AND (mb.expires_at IS NULL OR mb.expires_at > unixepoch())`,
+  ).bind(job.messageId).first<MessageRow & { user_id?: string }>()
+  if (!record || record.status === 'ready' || record.status === 'sent') return
+  if (!record.raw_key) throw new Error('Raw message key is missing')
+
+  const raw = await env.MAIL_BUCKET.get(record.raw_key)
+  if (!raw) throw new Error('Raw message object is missing')
+  await parseRawMessage(record, await raw.arrayBuffer(), env)
+  if (record.user_id) {
+    await publishMailboxUpdate(env, record.user_id, {
+      messageId: record.id,
+      mailboxAddress: record.mailbox_address,
+      status: 'ready',
+    })
+  }
+}
+
 async function consumeOutboundJob(
   message: Message<MailQueueJob>,
   env: Env,
@@ -438,62 +489,50 @@ async function consumeSearchIndexJob(
   }
 }
 
+async function consumeSingleEmailMessage(message: Message<MailQueueJob>, env: Env): Promise<void> {
+  if (message.body.kind === 'realtime-sync') return consumeRealtimeJob(message, env)
+  if (message.body.kind === 'gmail-sync') return consumeGmailSyncJob(message, env)
+  if (message.body.kind === 'microsoft-sync') return consumeMicrosoftSyncJob(message, env)
+  if (message.body.kind === 'qq-mail-sync') return consumeQqMailSyncJob(message, env)
+  if (message.body.kind === 'naver-mail-sync') return consumeNaverMailSyncJob(message, env)
+  if (message.body.kind === 'yandex-mail-sync') return consumeYandexMailSyncJob(message, env)
+  if (message.body.kind === 'icloud-sync' || message.body.kind === 'linuxdo-mail-sync') {
+    return consumeExternalMailSyncJob(message, env)
+  }
+  if (message.body.kind === 'outbound') return consumeOutboundJob(message, env)
+  if (message.body.kind === 'index') return consumeSearchIndexJob(message, env)
+  try {
+    await parseMessage(message.body as ParseJob, env)
+    message.ack()
+  } catch (error) {
+    if (isD1QuotaError(error)) throw error
+    const detail = error instanceof Error ? error.message : 'Unable to parse message'
+    await env.DB.prepare(
+      `UPDATE messages
+          SET status = ?, processing_error = ?,
+              processing_attempts = processing_attempts + 1,
+              last_failed_at = unixepoch(), updated_at = unixepoch()
+        WHERE id = ?`,
+    ).bind(
+      queueFailureStatus(message.attempts),
+      detail.slice(0, 500),
+      (message.body as ParseJob).messageId,
+    ).run()
+    message.retry({ delaySeconds: 30 })
+  }
+}
+
 export async function consumeEmailQueue(batch: MessageBatch<MailQueueJob>, env: Env): Promise<void> {
   await ensureSchema(env.DB)
-  for (const message of batch.messages) {
-    if (message.body.kind === 'realtime-sync') {
-      await consumeRealtimeJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'gmail-sync') {
-      await consumeGmailSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'microsoft-sync') {
-      await consumeMicrosoftSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'qq-mail-sync') {
-      await consumeQqMailSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'naver-mail-sync') {
-      await consumeNaverMailSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'yandex-mail-sync') {
-      await consumeYandexMailSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'icloud-sync' || message.body.kind === 'linuxdo-mail-sync') {
-      await consumeExternalMailSyncJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'outbound') {
-      await consumeOutboundJob(message, env)
-      continue
-    }
-    if (message.body.kind === 'index') {
-      await consumeSearchIndexJob(message, env)
-      continue
-    }
-    try {
-      await parseMessage(message.body as ParseJob, env)
-      message.ack()
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : 'Unable to parse message'
-      await env.DB.prepare(
-        `UPDATE messages
-            SET status = ?, processing_error = ?,
-                processing_attempts = processing_attempts + 1,
-                last_failed_at = unixepoch(), updated_at = unixepoch()
-          WHERE id = ?`,
-      ).bind(
-        queueFailureStatus(message.attempts),
-        detail.slice(0, 500),
-        (message.body as ParseJob).messageId,
-      ).run()
-      message.retry({ delaySeconds: 30 })
-    }
-  }
+  const results = await Promise.allSettled(
+    batch.messages.map((message) => consumeSingleEmailMessage(message, env)),
+  )
+  const quotaFailure = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected' && isD1QuotaError(result.reason),
+  )
+  if (quotaFailure) throw quotaFailure.reason
+  const otherFailure = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  )
+  if (otherFailure) throw otherFailure.reason
 }

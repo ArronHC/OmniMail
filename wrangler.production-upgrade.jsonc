@@ -79,15 +79,15 @@
     "consumers": [
       {
         "queue": "omnimail-mail",
-        "max_batch_size": 1,
-        "max_batch_timeout": 2,
+        "max_batch_size": 5,
+        "max_batch_timeout": 0,
         "max_retries": 3,
         "dead_letter_queue": "omnimail-mail-dead"
       },
       {
         "queue": "omnimail-notifications",
-        "max_batch_size": 1,
-        "max_batch_timeout": 2,
+        "max_batch_size": 5,
+        "max_batch_timeout": 0,
         "max_retries": 3,
         "dead_letter_queue": "omnimail-notifications-dead"
       }
@@ -95,7 +95,7 @@
   },
   "triggers": {
     "crons": [
-      "*/5 * * * *"
+      "*/2 * * * *"
     ]
   },
   "observability": {

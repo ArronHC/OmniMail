@@ -15,8 +15,9 @@ export class RealtimeUpdates extends DurableObject<Env> {
     if (this.ctx.getWebSockets().length >= 8) return new Response('Connection limit reached', { status: 429 })
     const pair = new WebSocketPair()
     this.ctx.acceptWebSocket(pair[1])
-    pair[1].serializeAttachment({ expiresAt: Date.now() + 300_000 })
-    if (!await this.ctx.storage.getAlarm()) await this.ctx.storage.setAlarm(Date.now() + 300_000)
+    const ttlMs = 1_800_000
+    pair[1].serializeAttachment({ expiresAt: Date.now() + ttlMs })
+    if (!await this.ctx.storage.getAlarm()) await this.ctx.storage.setAlarm(Date.now() + ttlMs)
     pair[1].send(JSON.stringify({ type: 'connected' }))
     return new Response(null, { status: 101, webSocket: pair[0] })
   }

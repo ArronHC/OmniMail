@@ -143,7 +143,7 @@ export function QqMailWorkspace({ enabled, remoteImagesEnabled, canSend }: {
     }
   }, [loadAccounts, loadMessages])
 
-  useRealtimeRefresh('qq', accountId, refresh)
+  useRealtimeRefresh('qq', accountId, refresh, enabled && accounts.length > 0)
 
   useEffect(() => {
     void loadAccounts().catch((loadError) => {
